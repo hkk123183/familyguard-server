@@ -36,11 +36,20 @@ PORT = int(os.environ.get("PORT", "8787"))
 MAX_BODY = 1024 * 1024
 STATE_LOCK = threading.Lock()
 
+DEFAULT_PLAN = {
+    "enabled": True,
+    "slots": [
+        {"mode": "study", "start": "07:30", "end": "17:30"},
+        {"mode": "free", "start": "17:30", "end": "22:00"},
+        {"mode": "sleep", "start": "22:00", "end": "07:00"},
+    ],
+}
+
 DEFAULT_STATE = {
     "allowed": ["com.miui.gallery", "com.android.camera"],
     "locked": False,
     "version": 1,
-    "apps": {},           # package -> {"label": str}
+    "apps": {},           # package -> {"label": str, "category": str}
     "requests": [],       # [{id, package, minutes, reason, status, createdAt, decidedAt, note}]
     "grants": [],         # [{package, expiresAt}]
     "quiet": {"enabled": False, "start": "22:00", "end": "07:00"},
@@ -48,9 +57,36 @@ DEFAULT_STATE = {
     "childName": "孩子的手机",
     "uninstall": [],      # [{id, package, label, status, createdAt, doneAt, detail}]
     "cleanup": {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""},
-    "child": {"lastSeen": 0, "battery": 0, "online": False},
+    "plan": DEFAULT_PLAN,
+    "modeOverride": {"mode": "", "until": 0},
+    "grantAllUntil": 0,
+    "notice": {"text": "", "at": 0},
+    "child": {"lastSeen": 0, "battery": 0, "online": False, "net": ""},
     "updatedAt": int(time.time() * 1000),
 }
+
+
+def app_category(package: str, label: str = "") -> str:
+    """Best-effort category used by the 学习/自由 scheduling rules."""
+    text = (package + " " + (label or "")).lower()
+    rules = [
+        ("学习", ["wps", "office", "notes", "note", "calculator", "dictionary", "dict",
+                  "homework", "study", "scanner", "email", "阅读", "词典", "笔记", "计算"]),
+        ("社交", ["wechat", "tencent.mm", "mobileqq", "qq", "weibo", "sina", "xingin",
+                  "xiaohongshu", "social", "微信", "社交"]),
+        ("游戏", ["game", "tmgp", "mihoyo", "king", "游戏"]),
+        ("娱乐", ["douyin", "aweme", "kuaishou", "gifmaker", "video", "bilibili", "qiyi",
+                  "youku", "music", "player", "fm", "read", "dragon", "news", "article",
+                  "toutiao", "抖音", "视频", "音乐", "小说", "头条"]),
+        ("系统", ["phone", "contacts", "settings", "camera", "gallery", "clock", "calendar",
+                  "weather", "market", "security", "dialer", "system"]),
+    ]
+    for name, keys in rules:
+        for key in keys:
+            if key in text:
+                return name
+    return "其他"
+
 
 
 def now_ms() -> int:
@@ -78,7 +114,14 @@ def normalize_state(data: dict) -> dict:
         state["cleanup"] = {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""}
     if not isinstance(state.get("childName"), str) or not state["childName"].strip():
         state["childName"] = "孩子的手机"
+    if not isinstance(state.get("plan"), dict) or not isinstance(state.get("plan", {}).get("slots"), list):
+        state["plan"] = dict(DEFAULT_PLAN)
+    if not isinstance(state.get("modeOverride"), dict):
+        state["modeOverride"] = {"mode": "", "until": 0}
+    if not isinstance(state.get("notice"), dict):
+        state["notice"] = {"text": "", "at": 0}
     state["installUntil"] = int(state.get("installUntil", 0) or 0)
+    state["grantAllUntil"] = int(state.get("grantAllUntil", 0) or 0)
     return state
 
 
@@ -181,13 +224,29 @@ def effective_allowed(state: dict) -> list:
     return sorted(values)
 
 
+def study_allowed(state: dict) -> list:
+    """学习时段允许基础清单里的“学习/系统工具”类应用。"""
+    values = []
+    for pkg in state.get("allowed", []):
+        meta = state.get("apps", {}).get(pkg, {}) or {}
+        cat = meta.get("category") or app_category(pkg, meta.get("label", ""))
+        if cat in ("学习", "系统"):
+            values.append(pkg)
+    return sorted(set(values))
+
+
 def policy_payload(state: dict) -> dict:
     return {
         "ok": True,
         "allowed": effective_allowed(state),
         "baseAllowed": sorted(set(state.get("allowed", []))),
+        "studyAllowed": study_allowed(state),
         "locked": bool(state.get("locked", False)),
         "grants": state.get("grants", []),
+        "grantAllUntil": int(state.get("grantAllUntil", 0) or 0),
+        "plan": state.get("plan", DEFAULT_PLAN),
+        "modeOverride": state.get("modeOverride", {"mode": "", "until": 0}),
+        "notice": state.get("notice", {"text": "", "at": 0}),
         "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
         "installUntil": int(state.get("installUntil", 0) or 0),
         "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
@@ -203,9 +262,11 @@ def state_payload(state: dict) -> dict:
     child = state.get("child", {})
     apps = []
     for pkg, meta in state.get("apps", {}).items():
+        meta = meta or {}
         apps.append({
             "package": pkg,
-            "label": (meta or {}).get("label", pkg),
+            "label": meta.get("label", pkg),
+            "category": meta.get("category") or app_category(pkg, meta.get("label", "")),
             "allowed": pkg in set(state.get("allowed", [])),
         })
     apps.sort(key=lambda a: a["label"])
@@ -215,11 +276,20 @@ def state_payload(state: dict) -> dict:
             "online": bool(child.get("online", False)),
             "lastSeen": int(child.get("lastSeen", 0) or 0),
             "battery": int(child.get("battery", 0) or 0),
+            "net": child.get("net", ""),
+            "model": child.get("model", ""),
+            "android": child.get("android", ""),
+            "flags": child.get("flags", {}),
         },
         "allowed": sorted(set(state.get("allowed", []))),
         "effectiveAllowed": effective_allowed(state),
+        "studyAllowed": study_allowed(state),
         "locked": bool(state.get("locked", False)),
         "grants": state.get("grants", []),
+        "grantAllUntil": int(state.get("grantAllUntil", 0) or 0),
+        "plan": state.get("plan", DEFAULT_PLAN),
+        "modeOverride": state.get("modeOverride", {"mode": "", "until": 0}),
+        "notice": state.get("notice", {"text": "", "at": 0}),
         "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
         "installUntil": int(state.get("installUntil", 0) or 0),
         "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
@@ -317,7 +387,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/heartbeat":
                 apps = body.get("apps") or []
                 state["apps"] = {
-                    str(item.get("package")): {"label": str(item.get("label", item.get("package")))}
+                    str(item.get("package")): {
+                        "label": str(item.get("label", item.get("package"))),
+                        "category": app_category(
+                            str(item.get("package")),
+                            str(item.get("label", item.get("package"))),
+                        ),
+                    }
                     for item in apps
                     if isinstance(item, dict) and item.get("package")
                 }
@@ -325,9 +401,66 @@ class Handler(BaseHTTPRequestHandler):
                     "lastSeen": now_ms(),
                     "battery": int(body.get("battery", 0) or 0),
                     "online": True,
+                    "net": str(body.get("net", "") or "")[:20],
+                    "model": str(body.get("model", "") or "")[:40],
+                    "android": str(body.get("android", "") or "")[:12],
+                    "flags": body.get("flags") if isinstance(body.get("flags"), dict) else {},
                 }
                 STORAGE.save(state)
                 self._json(200, policy_payload(state))
+                return
+
+            if path == "/api/mode":
+                mode = str(body.get("mode", "") or "")
+                if mode not in ("study", "free", "sleep"):
+                    self._json(400, {"ok": False, "error": "bad_mode"})
+                    return
+                until = int(body.get("until", 0) or 0)
+                if until <= now_ms():
+                    until = now_ms() + 2 * 3600_000
+                state["modeOverride"] = {"mode": mode, "until": until}
+                state["locked"] = False
+                state["grants"] = []
+                state["notice"] = {"text": "", "at": 0}
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/plan":
+                slots = body.get("slots")
+                if not isinstance(slots, list) or not slots:
+                    self._json(400, {"ok": False, "error": "bad_slots"})
+                    return
+                clean = []
+                for slot in slots[:8]:
+                    if not isinstance(slot, dict):
+                        continue
+                    mode = str(slot.get("mode", ""))
+                    start = str(slot.get("start", ""))
+                    end = str(slot.get("end", ""))
+                    if mode in ("study", "free", "sleep") and len(start) == 5 and len(end) == 5:
+                        clean.append({"mode": mode, "start": start, "end": end})
+                if not clean:
+                    self._json(400, {"ok": False, "error": "bad_slots"})
+                    return
+                state["plan"] = {"enabled": True, "slots": clean}
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/grant-all":
+                if bool(body.get("enabled", False)):
+                    minutes = max(5, min(120, int(body.get("minutes", 30) or 30)))
+                    state["grantAllUntil"] = now_ms() + minutes * 60_000
+                    state["notice"] = {"text": "家长临时放行全部应用 %d 分钟。" % minutes, "at": now_ms()}
+                else:
+                    state["grantAllUntil"] = 0
+                    state["notice"] = {"text": "家长已结束临时放行。", "at": now_ms()}
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
                 return
 
             if path == "/api/apps":
@@ -475,15 +608,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 req["decidedAt"] = now_ms()
                 req["note"] = note
+                label = (state.get("apps", {}).get(req["package"], {}) or {}).get("label", req["package"])
                 if action == "approve":
+                    minutes = max(5, min(120, int(body.get("minutes", req.get("minutes", 30)) or 30)))
+                    req["minutes"] = minutes
                     req["status"] = "approved"
                     state.setdefault("grants", []).append({
                         "id": "grant_" + str(now_ms()),
                         "package": req["package"],
-                        "expiresAt": now_ms() + int(req.get("minutes", 30)) * 60_000,
+                        "expiresAt": now_ms() + minutes * 60_000,
                     })
+                    state["notice"] = {"text": "家长同意了：%s 可用 %d 分钟。" % (label, minutes), "at": now_ms()}
                 else:
                     req["status"] = "denied"
+                    state["notice"] = {"text": "家长暂未同意这次申请。", "at": now_ms()}
                 bump(state)
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "state": state_payload(state)})
