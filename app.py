@@ -101,23 +101,24 @@ def beijing_now() -> datetime:
 
 
 def next_boundary_ms(slots) -> int:
-    """Next slot start in Beijing time; manual mode override ends there."""
+    """Next slot start/end in Beijing time; manual mode override ends there."""
     now = beijing_now()
     now_min = now.hour * 60 + now.minute
     best = None
     for slot in slots or []:
         if not isinstance(slot, dict):
             continue
-        try:
-            hh, mm = str(slot.get("start", "")).split(":")
-            start = int(hh) * 60 + int(mm)
-        except Exception:
-            continue
-        delta = (start - now_min) % 1440
-        if delta == 0:
-            delta = 1440
-        if best is None or delta < best:
-            best = delta
+        for key in ("start", "end"):
+            try:
+                hh, mm = str(slot.get(key, "")).split(":")
+                minute = int(hh) * 60 + int(mm)
+            except Exception:
+                continue
+            delta = (minute - now_min) % 1440
+            if delta == 0:
+                delta = 1440
+            if best is None or delta < best:
+                best = delta
     if not best:
         best = 120
     return int((now + timedelta(minutes=best)).timestamp() * 1000)
