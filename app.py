@@ -44,6 +44,7 @@ DEFAULT_STATE = {
     "requests": [],       # [{id, package, minutes, reason, status, createdAt, decidedAt, note}]
     "grants": [],         # [{package, expiresAt}]
     "quiet": {"enabled": False, "start": "22:00", "end": "07:00"},
+    "installUntil": 0,
     "child": {"lastSeen": 0, "battery": 0, "online": False},
     "updatedAt": int(time.time() * 1000),
 }
@@ -68,6 +69,7 @@ def normalize_state(data: dict) -> dict:
         state["child"] = {"lastSeen": 0, "battery": 0, "online": False}
     if not isinstance(state.get("quiet"), dict):
         state["quiet"] = {"enabled": False, "start": "22:00", "end": "07:00"}
+    state["installUntil"] = int(state.get("installUntil", 0) or 0)
     return state
 
 
@@ -153,6 +155,8 @@ def clean_locked(state: dict) -> dict:
         g for g in state.get("grants", [])
         if int(g.get("expiresAt", 0)) > now
     ]
+    if int(state.get("installUntil", 0) or 0) <= now:
+        state["installUntil"] = 0
     child = state.setdefault("child", {})
     last = int(child.get("lastSeen", 0) or 0)
     child["online"] = (now - last) < 30_000
@@ -176,6 +180,8 @@ def policy_payload(state: dict) -> dict:
         "locked": bool(state.get("locked", False)),
         "grants": state.get("grants", []),
         "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
+        "installUntil": int(state.get("installUntil", 0) or 0),
+        "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
         "version": int(state.get("version", 1)),
         "serverTime": now_ms(),
     }
@@ -203,6 +209,8 @@ def state_payload(state: dict) -> dict:
         "locked": bool(state.get("locked", False)),
         "grants": state.get("grants", []),
         "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
+        "installUntil": int(state.get("installUntil", 0) or 0),
+        "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
         "version": int(state.get("version", 1)),
         "apps": apps,
         "requests": sorted(
@@ -313,6 +321,17 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/lock":
                 state["locked"] = bool(body.get("locked", False))
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/install":
+                if bool(body.get("enabled", False)):
+                    minutes = max(5, min(120, int(body.get("minutes", 30) or 30)))
+                    state["installUntil"] = now_ms() + minutes * 60_000
+                else:
+                    state["installUntil"] = 0
                 bump(state)
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "state": state_payload(state)})
