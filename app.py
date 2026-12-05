@@ -43,6 +43,7 @@ DEFAULT_STATE = {
     "apps": {},           # package -> {"label": str}
     "requests": [],       # [{id, package, minutes, reason, status, createdAt, decidedAt, note}]
     "grants": [],         # [{package, expiresAt}]
+    "quiet": {"enabled": False, "start": "22:00", "end": "07:00"},
     "child": {"lastSeen": 0, "battery": 0, "online": False},
     "updatedAt": int(time.time() * 1000),
 }
@@ -65,6 +66,8 @@ def normalize_state(data: dict) -> dict:
         state["grants"] = []
     if not isinstance(state.get("child"), dict):
         state["child"] = {"lastSeen": 0, "battery": 0, "online": False}
+    if not isinstance(state.get("quiet"), dict):
+        state["quiet"] = {"enabled": False, "start": "22:00", "end": "07:00"}
     return state
 
 
@@ -172,6 +175,7 @@ def policy_payload(state: dict) -> dict:
         "baseAllowed": sorted(set(state.get("allowed", []))),
         "locked": bool(state.get("locked", False)),
         "grants": state.get("grants", []),
+        "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
         "version": int(state.get("version", 1)),
         "serverTime": now_ms(),
     }
@@ -198,6 +202,7 @@ def state_payload(state: dict) -> dict:
         "effectiveAllowed": effective_allowed(state),
         "locked": bool(state.get("locked", False)),
         "grants": state.get("grants", []),
+        "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
         "version": int(state.get("version", 1)),
         "apps": apps,
         "requests": sorted(
@@ -308,6 +313,18 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/lock":
                 state["locked"] = bool(body.get("locked", False))
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/quiet":
+                q = state.setdefault("quiet", {"enabled": False, "start": "22:00", "end": "07:00"})
+                q["enabled"] = bool(body.get("enabled", False))
+                if isinstance(body.get("start"), str) and len(body["start"]) == 5:
+                    q["start"] = body["start"]
+                if isinstance(body.get("end"), str) and len(body["end"]) == 5:
+                    q["end"] = body["end"]
                 bump(state)
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "state": state_payload(state)})
