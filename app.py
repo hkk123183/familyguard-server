@@ -476,12 +476,26 @@ class Handler(BaseHTTPRequestHandler):
                     mode = str(slot.get("mode", ""))
                     start = str(slot.get("start", ""))
                     end = str(slot.get("end", ""))
-                    if mode in ("study", "free", "sleep") and len(start) == 5 and len(end) == 5:
-                        clean.append({"mode": mode, "start": start, "end": end})
+                    if mode not in ("study", "free", "sleep"):
+                        continue
+                    if not (len(start) == 5 and len(end) == 5):
+                        continue
+                    try:
+                        sh, sm = start.split(":")
+                        eh, em = end.split(":")
+                        int(sh), int(sm), int(eh), int(em)
+                    except Exception:
+                        continue
+                    clean.append({"mode": mode, "start": start, "end": end})
                 if not clean:
                     self._json(400, {"ok": False, "error": "bad_slots"})
                     return
+                clean.sort(key=lambda s: int(s["start"].split(":")[0]) * 60 + int(s["start"].split(":")[1]))
                 state["plan"] = {"enabled": True, "slots": clean}
+                # 改了计划就取消手动覆盖，立即按新计划执行。
+                state["modeOverride"] = {"mode": "", "until": 0}
+                if not state.get("notice"):
+                    state["notice"] = {"text": "", "at": 0}
                 bump(state)
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "state": state_payload(state)})
