@@ -23,8 +23,11 @@ import os
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+BEIJING_TZ = timezone(timedelta(hours=8))
 
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -91,6 +94,33 @@ def app_category(package: str, label: str = "") -> str:
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def beijing_now() -> datetime:
+    return datetime.now(BEIJING_TZ)
+
+
+def next_boundary_ms(slots) -> int:
+    """Next slot start in Beijing time; manual mode override ends there."""
+    now = beijing_now()
+    now_min = now.hour * 60 + now.minute
+    best = None
+    for slot in slots or []:
+        if not isinstance(slot, dict):
+            continue
+        try:
+            hh, mm = str(slot.get("start", "")).split(":")
+            start = int(hh) * 60 + int(mm)
+        except Exception:
+            continue
+        delta = (start - now_min) % 1440
+        if delta == 0:
+            delta = 1440
+        if best is None or delta < best:
+            best = delta
+    if not best:
+        best = 120
+    return int((now + timedelta(minutes=best)).timestamp() * 1000)
 
 
 def normalize_state(data: dict) -> dict:
@@ -412,10 +442,16 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/mode":
                 mode = str(body.get("mode", "") or "")
+                if mode in ("", "auto"):
+                    state["modeOverride"] = {"mode": "", "until": 0}
+                    bump(state)
+                    STORAGE.save(state)
+                    self._json(200, {"ok": True, "state": state_payload(state)})
+                    return
                 if mode not in ("study", "free", "sleep"):
                     self._json(400, {"ok": False, "error": "bad_mode"})
                     return
-                until = int(body.get("until", 0) or 0)
+                until = next_boundary_ms(state.get("plan", DEFAULT_PLAN).get("slots", []))
                 if until <= now_ms():
                     until = now_ms() + 2 * 3600_000
                 state["modeOverride"] = {"mode": mode, "until": until}
