@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""
+家护 FamilyGuard · 家庭后端（MVP）
+
+本地运行：
+    python server/app.py
+    # http://127.0.0.1:8787/healthz
+
+Hostless：
+    - 设置环境变量 DATABASE_URL（Hostless PostgreSQL）
+    - 设置 FAMILY_TOKEN（家长端/孩子端使用同一个家庭令牌）
+    - 启动命令：python app.py
+    - 服务会读取 PORT 并绑定 0.0.0.0
+
+数据只保存：允许的应用、锁机状态、临时授权、申请、孩子在线状态。
+不保存位置、聊天、相册、浏览记录。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SQLITE_PATH = os.environ.get("SQLITE_PATH", os.path.join(APP_DIR, "familyguard.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+FAMILY_TOKEN = os.environ.get("FAMILY_TOKEN", "family-demo")
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8787"))
+MAX_BODY = 1024 * 1024
+STATE_LOCK = threading.Lock()
+
+DEFAULT_STATE = {
+    "allowed": [],
+    "locked": False,
+    "version": 1,
+    "apps": {},           # package -> {"label": str}
+    "requests": [],       # [{id, package, minutes, reason, status, createdAt, decidedAt, note}]
+    "grants": [],         # [{package, expiresAt}]
+    "child": {"lastSeen": 0, "battery": 0, "online": False},
+    "updatedAt": int(time.time() * 1000),
+}
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def normalize_state(data: dict) -> dict:
+    state = dict(DEFAULT_STATE)
+    state.update(data or {})
+    if not isinstance(state.get("allowed"), list):
+        state["allowed"] = []
+    if not isinstance(state.get("apps"), dict):
+        state["apps"] = {}
+    if not isinstance(state.get("requests"), list):
+        state["requests"] = []
+    if not isinstance(state.get("grants"), list):
+        state["grants"] = []
+    if not isinstance(state.get("child"), dict):
+        state["child"] = {"lastSeen": 0, "battery": 0, "online": False}
+    return state
+
+
+class Storage:
+    """SQLite for local; PostgreSQL when DATABASE_URL exists."""
+
+    def __init__(self) -> None:
+        self.pg = bool(DATABASE_URL)
+
+    def _sqlite_conn(self):
+        conn = sqlite3.connect(SQLITE_PATH, timeout=10)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS family_state (id INTEGER PRIMARY KEY, data TEXT NOT NULL)"
+        )
+        return conn
+
+    def load(self) -> dict:
+        if self.pg:
+            import psycopg  # type: ignore
+
+            with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "CREATE TABLE IF NOT EXISTS family_state (id INTEGER PRIMARY KEY, data JSONB NOT NULL)"
+                    )
+                    cur.execute("SELECT data FROM family_state WHERE id = 1")
+                    row = cur.fetchone()
+                    if row:
+                        value = row[0]
+                        return normalize_state(value if isinstance(value, dict) else json.loads(value))
+                    self._pg_save(cur, DEFAULT_STATE)
+                    return normalize_state(dict(DEFAULT_STATE))
+        conn = self._sqlite_conn()
+        try:
+            cur = conn.execute("SELECT data FROM family_state WHERE id = 1")
+            row = cur.fetchone()
+            if row:
+                return normalize_state(json.loads(row[0]))
+            conn.execute(
+                "INSERT INTO family_state (id, data) VALUES (1, ?)",
+                (json.dumps(DEFAULT_STATE, ensure_ascii=False),),
+            )
+            conn.commit()
+            return normalize_state(dict(DEFAULT_STATE))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _pg_save(cur, data: dict) -> None:
+        cur.execute(
+            "INSERT INTO family_state (id, data) VALUES (1, %s::jsonb) "
+            "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data",
+            (json.dumps(data, ensure_ascii=False),),
+        )
+
+    def save(self, data: dict) -> None:
+        if self.pg:
+            import psycopg  # type: ignore
+
+            with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    self._pg_save(cur, data)
+            return
+        conn = self._sqlite_conn()
+        try:
+            conn.execute(
+                "INSERT INTO family_state (id, data) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+                (json.dumps(data, ensure_ascii=False),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+STORAGE = Storage()
+
+
+def clean_locked(state: dict) -> dict:
+    """Remove expired grants and refresh online status. Caller holds STATE_LOCK."""
+    now = now_ms()
+    state["grants"] = [
+        g for g in state.get("grants", [])
+        if int(g.get("expiresAt", 0)) > now
+    ]
+    child = state.setdefault("child", {})
+    last = int(child.get("lastSeen", 0) or 0)
+    child["online"] = (now - last) < 30_000
+    return state
+
+
+def effective_allowed(state: dict) -> list:
+    values = set(state.get("allowed", []))
+    now = now_ms()
+    for grant in state.get("grants", []):
+        if int(grant.get("expiresAt", 0)) > now and grant.get("package"):
+            values.add(grant["package"])
+    return sorted(values)
+
+
+def policy_payload(state: dict) -> dict:
+    return {
+        "ok": True,
+        "allowed": effective_allowed(state),
+        "baseAllowed": sorted(set(state.get("allowed", []))),
+        "locked": bool(state.get("locked", False)),
+        "grants": state.get("grants", []),
+        "version": int(state.get("version", 1)),
+        "serverTime": now_ms(),
+    }
+
+
+def state_payload(state: dict) -> dict:
+    child = state.get("child", {})
+    apps = []
+    for pkg, meta in state.get("apps", {}).items():
+        apps.append({
+            "package": pkg,
+            "label": (meta or {}).get("label", pkg),
+            "allowed": pkg in set(state.get("allowed", [])),
+        })
+    apps.sort(key=lambda a: a["label"])
+    return {
+        "ok": True,
+        "child": {
+            "online": bool(child.get("online", False)),
+            "lastSeen": int(child.get("lastSeen", 0) or 0),
+            "battery": int(child.get("battery", 0) or 0),
+        },
+        "allowed": sorted(set(state.get("allowed", []))),
+        "effectiveAllowed": effective_allowed(state),
+        "locked": bool(state.get("locked", False)),
+        "grants": state.get("grants", []),
+        "version": int(state.get("version", 1)),
+        "apps": apps,
+        "requests": sorted(
+            state.get("requests", []),
+            key=lambda r: int(r.get("createdAt", 0)),
+            reverse=True,
+        )[:30],
+        "serverTime": now_ms(),
+    }
+
+
+def bump(state: dict) -> None:
+    state["version"] = int(state.get("version", 1)) + 1
+    state["updatedAt"] = now_ms()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "FamilyGuard/1.0"
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        print("[%s] %s" % (self.log_date_time_string(), fmt % args), flush=True)
+
+    def _json(self, code: int, data: dict) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth(self) -> bool:
+        token = self.headers.get("X-Family-Token", "")
+        if token != FAMILY_TOKEN:
+            # Allow ?token= for quick curl tests.
+            query = parse_qs(urlparse(self.path).query)
+            token = (query.get("token") or [""])[0]
+        if token != FAMILY_TOKEN:
+            self._json(401, {"ok": False, "error": "unauthorized"})
+            return False
+        return True
+
+    def _body(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        if length > MAX_BODY:
+            raise ValueError("body too large")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if path == "/healthz":
+            self._json(200, {"ok": True, "service": "familyguard", "time": now_ms()})
+            return
+        if not self._auth():
+            return
+        with STATE_LOCK:
+            state = clean_locked(STORAGE.load())
+            if path == "/api/policy":
+                self._json(200, policy_payload(state))
+                return
+            if path == "/api/state":
+                self._json(200, state_payload(state))
+                return
+            if path == "/api/requests":
+                self._json(200, {"ok": True, "requests": state.get("requests", [])[-30:]})
+                return
+        self._json(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if not self._auth():
+            return
+        try:
+            body = self._body()
+        except Exception as exc:
+            self._json(400, {"ok": False, "error": "bad_json", "detail": str(exc)})
+            return
+
+        with STATE_LOCK:
+            state = clean_locked(STORAGE.load())
+
+            if path == "/api/heartbeat":
+                apps = body.get("apps") or []
+                state["apps"] = {
+                    str(item.get("package")): {"label": str(item.get("label", item.get("package")))}
+                    for item in apps
+                    if isinstance(item, dict) and item.get("package")
+                }
+                state["child"] = {
+                    "lastSeen": now_ms(),
+                    "battery": int(body.get("battery", 0) or 0),
+                    "online": True,
+                }
+                STORAGE.save(state)
+                self._json(200, policy_payload(state))
+                return
+
+            if path == "/api/apps":
+                allowed = [str(p) for p in (body.get("allowed") or []) if str(p).strip()]
+                state["allowed"] = sorted(set(allowed))
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/lock":
+                state["locked"] = bool(body.get("locked", False))
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/request":
+                package = str(body.get("package", "") or "").strip()
+                minutes = max(5, min(240, int(body.get("minutes", 30) or 30)))
+                reason = str(body.get("reason", "") or "")[:200]
+                if not package:
+                    self._json(400, {"ok": False, "error": "package_required"})
+                    return
+                pending = [r for r in state.get("requests", []) if r.get("status") == "pending"]
+                if len(pending) >= 5:
+                    self._json(429, {"ok": False, "error": "too_many_pending"})
+                    return
+                req = {
+                    "id": "req_" + str(int(time.time() * 1000)) + "_" + str(len(state["requests"])),
+                    "package": package,
+                    "minutes": minutes,
+                    "reason": reason,
+                    "status": "pending",
+                    "createdAt": now_ms(),
+                    "decidedAt": 0,
+                    "note": "",
+                }
+                state.setdefault("requests", []).append(req)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "request": req})
+                return
+
+            if path == "/api/decision":
+                req_id = str(body.get("id", "") or "")
+                action = str(body.get("action", "") or "")
+                note = str(body.get("note", "") or "")[:200]
+                req = next((r for r in state.get("requests", []) if r.get("id") == req_id), None)
+                if not req:
+                    self._json(404, {"ok": False, "error": "request_not_found"})
+                    return
+                if req.get("status") != "pending":
+                    self._json(409, {"ok": False, "error": "already_decided"})
+                    return
+                req["decidedAt"] = now_ms()
+                req["note"] = note
+                if action == "approve":
+                    req["status"] = "approved"
+                    state.setdefault("grants", []).append({
+                        "id": "grant_" + str(now_ms()),
+                        "package": req["package"],
+                        "expiresAt": now_ms() + int(req.get("minutes", 30)) * 60_000,
+                    })
+                else:
+                    req["status"] = "denied"
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+        self._json(404, {"ok": False, "error": "not_found"})
+
+
+def main() -> None:
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+    print(f"FamilyGuard server listening on http://{HOST}:{PORT}", flush=True)
+    print(f"storage={'postgres' if DATABASE_URL else 'sqlite'}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("stopping", flush=True)
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
