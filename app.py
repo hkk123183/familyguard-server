@@ -58,6 +58,8 @@ DEFAULT_STATE = {
     "quiet": {"enabled": False, "start": "22:00", "end": "07:00"},
     "installUntil": 0,
     "childName": "孩子的手机",
+    "parentAvatar": "妈",
+    "parentGreeting": "",
     "uninstall": [],      # [{id, package, label, status, createdAt, doneAt, detail}]
     "cleanup": {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""},
     "plan": DEFAULT_PLAN,
@@ -145,6 +147,10 @@ def normalize_state(data: dict) -> dict:
         state["cleanup"] = {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""}
     if not isinstance(state.get("childName"), str) or not state["childName"].strip():
         state["childName"] = "孩子的手机"
+    if not isinstance(state.get("parentAvatar"), str) or not state["parentAvatar"].strip():
+        state["parentAvatar"] = "妈"
+    if not isinstance(state.get("parentGreeting"), str):
+        state["parentGreeting"] = ""
     if not isinstance(state.get("plan"), dict) or not isinstance(state.get("plan", {}).get("slots"), list):
         state["plan"] = dict(DEFAULT_PLAN)
     if not isinstance(state.get("modeOverride"), dict):
@@ -282,6 +288,8 @@ def policy_payload(state: dict) -> dict:
         "installUntil": int(state.get("installUntil", 0) or 0),
         "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
         "childName": state.get("childName", ""),
+        "parentAvatar": state.get("parentAvatar", "妈"),
+        "parentGreeting": state.get("parentGreeting", ""),
         "uninstall": [u for u in state.get("uninstall", []) if u.get("status") == "pending"][:10],
         "cleanup": state.get("cleanup", {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""}),
         "version": int(state.get("version", 1)),
@@ -325,6 +333,8 @@ def state_payload(state: dict) -> dict:
         "installUntil": int(state.get("installUntil", 0) or 0),
         "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
         "childName": state.get("childName", ""),
+        "parentAvatar": state.get("parentAvatar", "妈"),
+        "parentGreeting": state.get("parentGreeting", ""),
         "uninstall": sorted(
             state.get("uninstall", []),
             key=lambda u: int(u.get("createdAt", 0)),
@@ -556,6 +566,16 @@ class Handler(BaseHTTPRequestHandler):
                 name = str(body.get("name", "") or "").strip()[:30]
                 state["childName"] = name or "孩子的手机"
                 bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/parent-profile":
+                if "avatar" in body:
+                    avatar = str(body.get("avatar", "") or "").strip()[:2]
+                    state["parentAvatar"] = avatar or "妈"
+                if "greeting" in body:
+                    state["parentGreeting"] = str(body.get("greeting", "") or "").strip()[:20]
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "state": state_payload(state)})
                 return
