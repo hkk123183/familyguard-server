@@ -591,6 +591,8 @@ class Handler(BaseHTTPRequestHandler):
                     "note": "",
                 }
                 state.setdefault("requests", []).append(req)
+                state["notice"] = {"text": "申请已发送，等待家长回复。", "at": now_ms()}
+                bump(state)
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "request": req})
                 return
