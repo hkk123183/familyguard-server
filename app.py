@@ -37,7 +37,7 @@ MAX_BODY = 1024 * 1024
 STATE_LOCK = threading.Lock()
 
 DEFAULT_STATE = {
-    "allowed": [],
+    "allowed": ["com.miui.gallery", "com.android.camera"],
     "locked": False,
     "version": 1,
     "apps": {},           # package -> {"label": str}
@@ -45,6 +45,9 @@ DEFAULT_STATE = {
     "grants": [],         # [{package, expiresAt}]
     "quiet": {"enabled": False, "start": "22:00", "end": "07:00"},
     "installUntil": 0,
+    "childName": "孩子的手机",
+    "uninstall": [],      # [{id, package, label, status, createdAt, doneAt, detail}]
+    "cleanup": {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""},
     "child": {"lastSeen": 0, "battery": 0, "online": False},
     "updatedAt": int(time.time() * 1000),
 }
@@ -69,6 +72,12 @@ def normalize_state(data: dict) -> dict:
         state["child"] = {"lastSeen": 0, "battery": 0, "online": False}
     if not isinstance(state.get("quiet"), dict):
         state["quiet"] = {"enabled": False, "start": "22:00", "end": "07:00"}
+    if not isinstance(state.get("uninstall"), list):
+        state["uninstall"] = []
+    if not isinstance(state.get("cleanup"), dict):
+        state["cleanup"] = {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""}
+    if not isinstance(state.get("childName"), str) or not state["childName"].strip():
+        state["childName"] = "孩子的手机"
     state["installUntil"] = int(state.get("installUntil", 0) or 0)
     return state
 
@@ -182,6 +191,9 @@ def policy_payload(state: dict) -> dict:
         "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
         "installUntil": int(state.get("installUntil", 0) or 0),
         "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
+        "childName": state.get("childName", ""),
+        "uninstall": [u for u in state.get("uninstall", []) if u.get("status") == "pending"][:10],
+        "cleanup": state.get("cleanup", {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""}),
         "version": int(state.get("version", 1)),
         "serverTime": now_ms(),
     }
@@ -211,6 +223,13 @@ def state_payload(state: dict) -> dict:
         "quiet": state.get("quiet", {"enabled": False, "start": "22:00", "end": "07:00"}),
         "installUntil": int(state.get("installUntil", 0) or 0),
         "installAllowed": int(state.get("installUntil", 0) or 0) > now_ms(),
+        "childName": state.get("childName", ""),
+        "uninstall": sorted(
+            state.get("uninstall", []),
+            key=lambda u: int(u.get("createdAt", 0)),
+            reverse=True,
+        )[:30],
+        "cleanup": state.get("cleanup", {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""}),
         "version": int(state.get("version", 1)),
         "apps": apps,
         "requests": sorted(
@@ -344,6 +363,74 @@ class Handler(BaseHTTPRequestHandler):
                     q["start"] = body["start"]
                 if isinstance(body.get("end"), str) and len(body["end"]) == 5:
                     q["end"] = body["end"]
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/child-name":
+                name = str(body.get("name", "") or "").strip()[:30]
+                state["childName"] = name or "孩子的手机"
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/cleanup":
+                c = state.setdefault("cleanup", {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""})
+                if "enabled" in body:
+                    c["enabled"] = bool(body.get("enabled"))
+                if "hour" in body:
+                    try:
+                        c["hour"] = max(0, min(23, int(body.get("hour"))))
+                    except (TypeError, ValueError):
+                        pass
+                bump(state)
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/cleanup-result":
+                c = state.setdefault("cleanup", {"enabled": True, "hour": 3, "lastRun": 0, "lastResult": ""})
+                c["lastRun"] = now_ms()
+                c["lastResult"] = str(body.get("detail", "") or "")[:200]
+                STORAGE.save(state)
+                self._json(200, {"ok": True, "state": state_payload(state)})
+                return
+
+            if path == "/api/uninstall":
+                package = str(body.get("package", "") or "").strip()
+                label = str(body.get("label", "") or "").strip()[:60]
+                if not package:
+                    self._json(400, {"ok": False, "error": "package_required"})
+                    return
+                pending = [u for u in state.get("uninstall", []) if u.get("status") == "pending"]
+                existing = next((u for u in pending if u.get("package") == package), None)
+                if existing is None:
+                    existing = {
+                        "id": "un_" + str(now_ms()),
+                        "package": package,
+                        "label": label or package,
+                        "status": "pending",
+                        "createdAt": now_ms(),
+                        "doneAt": 0,
+                        "detail": "",
+                    }
+                    state.setdefault("uninstall", []).append(existing)
+                    bump(state)
+                    STORAGE.save(state)
+                self._json(200, {"ok": True, "item": existing, "state": state_payload(state)})
+                return
+
+            if path == "/api/uninstall-result":
+                item_id = str(body.get("id", "") or "")
+                item = next((u for u in state.get("uninstall", []) if u.get("id") == item_id), None)
+                if not item:
+                    self._json(404, {"ok": False, "error": "item_not_found"})
+                    return
+                item["status"] = "done" if body.get("ok") else "failed"
+                item["doneAt"] = now_ms()
+                item["detail"] = str(body.get("detail", "") or "")[:200]
                 bump(state)
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "state": state_payload(state)})
