@@ -50,6 +50,9 @@ DEFAULT_PLAN = {
 
 DEFAULT_STATE = {
     "allowed": ["com.miui.gallery", "com.android.camera"],
+    # 学习时段可用集合。None 表示沿用旧版“按分类推导”的默认值；
+    # 家长在家长端操作后写入显式列表，学习时段只认这份列表。
+    "studyAllowed": None,
     "locked": False,
     "version": 1,
     "apps": {},           # package -> {"label": str, "category": str}
@@ -131,6 +134,13 @@ def normalize_state(data: dict) -> dict:
     state.update(data or {})
     if not isinstance(state.get("allowed"), list):
         state["allowed"] = []
+    raw_study = state.get("studyAllowed")
+    if raw_study is None:
+        state["studyAllowed"] = None
+    elif isinstance(raw_study, list):
+        state["studyAllowed"] = sorted({str(p) for p in raw_study if str(p).strip()})
+    else:
+        state["studyAllowed"] = None
     if not isinstance(state.get("apps"), dict):
         state["apps"] = {}
     if not isinstance(state.get("requests"), list):
@@ -262,7 +272,14 @@ def effective_allowed(state: dict) -> list:
 
 
 def study_allowed(state: dict) -> list:
-    """学习时段允许基础清单里的“学习/系统工具”类应用。"""
+    """学习时段可用的应用。
+
+    家长端写入显式列表后以列表为准；旧数据没有列表时，退回
+    “基础允许里的学习/系统工具类应用”这一兼容默认值。
+    """
+    explicit = state.get("studyAllowed")
+    if isinstance(explicit, list):
+        return sorted(set(explicit))
     values = []
     for pkg in state.get("allowed", []):
         meta = state.get("apps", {}).get(pkg, {}) or {}
@@ -527,6 +544,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/apps":
                 allowed = [str(p) for p in (body.get("allowed") or []) if str(p).strip()]
                 state["allowed"] = sorted(set(allowed))
+                allowed_set = set(state["allowed"])
+                if "studyAllowed" in body:
+                    study = [
+                        str(p) for p in (body.get("studyAllowed") or [])
+                        if str(p).strip() and str(p) in allowed_set
+                    ]
+                    state["studyAllowed"] = sorted(set(study))
+                elif state.get("studyAllowed") is None:
+                    # 旧客户端只提交 allowed：把兼容默认值显式化，避免后续
+                    # 分类/安装变化导致学习时段规则漂移。
+                    state["studyAllowed"] = [
+                        p for p in study_allowed(state) if p in allowed_set
+                    ]
+                else:
+                    state["studyAllowed"] = [
+                        p for p in state["studyAllowed"] if p in allowed_set
+                    ]
                 bump(state)
                 STORAGE.save(state)
                 self._json(200, {"ok": True, "state": state_payload(state)})
