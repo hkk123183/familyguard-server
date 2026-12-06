@@ -424,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._json(200, {"ok": True, "service": "familyguard", "revision": "apps-auto-v2", "time": now_ms()})
+            self._json(200, {"ok": True, "service": "familyguard", "revision": "request-dedupe-v3", "time": now_ms()})
             return
         if not self._auth():
             return
@@ -697,6 +697,20 @@ class Handler(BaseHTTPRequestHandler):
                 reason = str(body.get("reason", "") or "")[:200]
                 if not package:
                     self._json(400, {"ok": False, "error": "package_required"})
+                    return
+                # 防重复：同一次“发送申请”被多点/重试时只保留一条待处理记录。
+                now = now_ms()
+                duplicate = next(
+                    (
+                        r for r in reversed(state.get("requests", []))
+                        if r.get("status") == "pending"
+                        and r.get("package") == package
+                        and now - int(r.get("createdAt", 0) or 0) < 30_000
+                    ),
+                    None,
+                )
+                if duplicate:
+                    self._json(200, {"ok": True, "request": duplicate, "duplicate": True})
                     return
                 pending = [r for r in state.get("requests", []) if r.get("status") == "pending"]
                 if len(pending) >= 5:
