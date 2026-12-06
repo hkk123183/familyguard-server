@@ -374,6 +374,18 @@ def bump(state: dict) -> None:
     state["updatedAt"] = now_ms()
 
 
+def apps_signature(apps) -> tuple:
+    """Stable fingerprint of the child-reported app list (package/label/category)."""
+    return tuple(sorted(
+        (
+            str(pkg),
+            str((meta or {}).get("label", pkg)),
+            str((meta or {}).get("category", "")),
+        )
+        for pkg, meta in (apps or {}).items()
+    ))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "FamilyGuard/1.0"
 
@@ -412,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._json(200, {"ok": True, "service": "familyguard", "revision": "study-allowed-v1", "time": now_ms()})
+            self._json(200, {"ok": True, "service": "familyguard", "revision": "apps-auto-v2", "time": now_ms()})
             return
         if not self._auth():
             return
@@ -444,7 +456,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/heartbeat":
                 apps = body.get("apps") or []
-                state["apps"] = {
+                new_apps = {
                     str(item.get("package")): {
                         "label": str(item.get("label", item.get("package"))),
                         "category": app_category(
@@ -455,6 +467,11 @@ class Handler(BaseHTTPRequestHandler):
                     for item in apps
                     if isinstance(item, dict) and item.get("package")
                 }
+                # 孩子端新装/卸载应用后，家长端应用页必须自动刷新。
+                # 只在应用列表真的变化时提升规则版本，避免每次心跳都重绘。
+                if apps_signature(state.get("apps", {})) != apps_signature(new_apps):
+                    bump(state)
+                state["apps"] = new_apps
                 state["child"] = {
                     "lastSeen": now_ms(),
                     "battery": int(body.get("battery", 0) or 0),
