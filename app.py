@@ -39,12 +39,13 @@ PORT = int(os.environ.get("PORT", "8787"))
 MAX_BODY = 1024 * 1024
 STATE_LOCK = threading.Lock()
 
+# days 用 Python datetime.weekday()：0=周一 … 6=周日。缺省/空表示每天。
 DEFAULT_PLAN = {
     "enabled": True,
     "slots": [
-        {"mode": "study", "start": "07:30", "end": "17:30"},
-        {"mode": "free", "start": "17:30", "end": "22:00"},
-        {"mode": "sleep", "start": "22:00", "end": "07:00"},
+        {"mode": "study", "start": "07:30", "end": "17:30", "days": [0, 1, 2, 3, 4]},
+        {"mode": "free", "start": "17:30", "end": "22:00", "days": [0, 1, 2, 3, 4, 5, 6]},
+        {"mode": "sleep", "start": "22:00", "end": "07:00", "days": [0, 1, 2, 3, 4, 5, 6]},
     ],
 }
 
@@ -105,28 +106,73 @@ def beijing_now() -> datetime:
     return datetime.now(BEIJING_TZ)
 
 
-def next_boundary_ms(slots) -> int:
-    """Next slot start/end in Beijing time; manual mode override ends there."""
-    now = beijing_now()
-    now_min = now.hour * 60 + now.minute
+def _parse_min(hhmm):
+    try:
+        hh, mm = str(hhmm).split(":")
+        return int(hh) * 60 + int(mm)
+    except Exception:
+        return None
+
+
+def _in_window(minute, start, end):
+    if start is None or end is None:
+        return False
+    if start == end:
+        return True
+    if start < end:
+        return start <= minute < end
+    return minute >= start or minute < end
+
+
+def _slot_has_day(slot, dow):
+    days = slot.get("days")
+    if not isinstance(days, list) or not days:
+        return True  # 旧数据没有 days：默认每天
+    try:
+        return int(dow) in [int(d) for d in days]
+    except Exception:
+        return True
+
+
+def _mode_at(slots, dow, minute):
+    """按周几计算某分钟所处的时段；跨午夜时段按开始日生效。"""
+    prev = (dow + 6) % 7
     best = None
+    best_rank = 0
     for slot in slots or []:
         if not isinstance(slot, dict):
             continue
-        for key in ("start", "end"):
-            try:
-                hh, mm = str(slot.get(key, "")).split(":")
-                minute = int(hh) * 60 + int(mm)
-            except Exception:
-                continue
-            delta = (minute - now_min) % 1440
-            if delta == 0:
-                delta = 1440
-            if best is None or delta < best:
-                best = delta
-    if not best:
-        best = 120
-    return int((now + timedelta(minutes=best)).timestamp() * 1000)
+        start = _parse_min(slot.get("start", ""))
+        end = _parse_min(slot.get("end", ""))
+        if start is None or end is None:
+            continue
+        if _slot_has_day(slot, dow):
+            applies = True
+        elif _slot_has_day(slot, prev) and start > end and minute < end:
+            applies = True  # 昨天开始、跨午夜的时段，今天凌晨仍生效
+        else:
+            applies = False
+        if not applies:
+            continue
+        if _in_window(minute, start, end):
+            rank = 3 if slot.get("mode") == "sleep" else 2 if slot.get("mode") == "study" else 1
+            if rank > best_rank:
+                best_rank = rank
+                best = slot.get("mode")
+    return best or "free"
+
+
+def next_boundary_ms(plan) -> int:
+    """下一次时段切换（按北京时间的周几计划计算）；手动覆盖在此时结束。"""
+    slots = (plan or {}).get("slots", [])
+    now = beijing_now()
+    cur = _mode_at(slots, now.weekday(), now.hour * 60 + now.minute)
+    for i in range(1, 1441):
+        t = now + timedelta(minutes=i)
+        m = _mode_at(slots, t.weekday(), t.hour * 60 + t.minute)
+        if m != cur:
+            return int(t.replace(second=0, microsecond=0).timestamp() * 1000)
+    return int((now + timedelta(hours=2)).timestamp() * 1000)
 
 
 def normalize_state(data: dict) -> dict:
@@ -163,6 +209,11 @@ def normalize_state(data: dict) -> dict:
         state["parentGreeting"] = ""
     if not isinstance(state.get("plan"), dict) or not isinstance(state.get("plan", {}).get("slots"), list):
         state["plan"] = dict(DEFAULT_PLAN)
+    # 旧数据时段没有 days：补成每天，避免升级后“到点不切换”。
+    plan_slots = state["plan"].get("slots", [])
+    for slot in plan_slots:
+        if isinstance(slot, dict) and not isinstance(slot.get("days"), list):
+            slot["days"] = [0, 1, 2, 3, 4, 5, 6]
     if not isinstance(state.get("modeOverride"), dict):
         state["modeOverride"] = {"mode": "", "until": 0}
     if not isinstance(state.get("notice"), dict):
@@ -424,7 +475,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._json(200, {"ok": True, "service": "familyguard", "revision": "request-dedupe-v3", "time": now_ms()})
+            self._json(200, {"ok": True, "service": "familyguard", "revision": "weekly-plan-v4", "time": now_ms()})
             return
         if not self._auth():
             return
@@ -496,7 +547,7 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in ("study", "free", "sleep"):
                     self._json(400, {"ok": False, "error": "bad_mode"})
                     return
-                until = next_boundary_ms(state.get("plan", DEFAULT_PLAN).get("slots", []))
+                until = next_boundary_ms(state.get("plan", DEFAULT_PLAN))
                 if until <= now_ms():
                     until = now_ms() + 2 * 3600_000
                 state["modeOverride"] = {"mode": mode, "until": until}
@@ -514,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(400, {"ok": False, "error": "bad_slots"})
                     return
                 clean = []
-                for slot in slots[:8]:
+                for slot in slots[:32]:
                     if not isinstance(slot, dict):
                         continue
                     mode = str(slot.get("mode", ""))
@@ -530,7 +581,20 @@ class Handler(BaseHTTPRequestHandler):
                         int(sh), int(sm), int(eh), int(em)
                     except Exception:
                         continue
-                    clean.append({"mode": mode, "start": start, "end": end})
+                    raw_days = slot.get("days")
+                    days = [0, 1, 2, 3, 4, 5, 6]
+                    if isinstance(raw_days, list) and raw_days:
+                        parsed = []
+                        for d in raw_days:
+                            try:
+                                di = int(d)
+                            except (TypeError, ValueError):
+                                continue
+                            if 0 <= di <= 6 and di not in parsed:
+                                parsed.append(di)
+                        if parsed:
+                            days = sorted(parsed)
+                    clean.append({"mode": mode, "start": start, "end": end, "days": days})
                 if not clean:
                     self._json(400, {"ok": False, "error": "bad_slots"})
                     return
