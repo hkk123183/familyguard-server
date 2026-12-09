@@ -475,7 +475,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._json(200, {"ok": True, "service": "familyguard", "revision": "weekly-plan-v4", "time": now_ms()})
+            self._json(200, {"ok": True, "service": "familyguard", "revision": "lock-time-fix-v5", "time": now_ms()})
             return
         if not self._auth():
             return
@@ -551,8 +551,6 @@ class Handler(BaseHTTPRequestHandler):
                 if until <= now_ms():
                     until = now_ms() + 2 * 3600_000
                 state["modeOverride"] = {"mode": mode, "until": until}
-                state["locked"] = False
-                state["grants"] = []
                 state["notice"] = {"text": "", "at": 0}
                 bump(state)
                 STORAGE.save(state)
