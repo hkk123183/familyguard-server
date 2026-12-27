@@ -135,7 +135,12 @@ def _slot_has_day(slot, dow):
 
 
 def _mode_at(slots, dow, minute):
-    """按周几计算某分钟所处的时段；跨午夜时段按开始日生效。"""
+    """按周几计算某分钟所处的时段；跨午夜时段按开始日生效。
+
+    没有时段时返回 sleep（始终睡眠）；有时段但没有覆盖该分钟（缺口）时返回 free。
+    """
+    if not slots:
+        return "sleep"
     prev = (dow + 6) % 7
     best = None
     best_rank = 0
@@ -387,6 +392,7 @@ def state_payload(state: dict) -> dict:
             "model": child.get("model", ""),
             "android": child.get("android", ""),
             "flags": child.get("flags", {}),
+            "currentApp": child.get("currentApp", ""),
         },
         "allowed": sorted(set(state.get("allowed", []))),
         "effectiveAllowed": effective_allowed(state),
@@ -475,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._json(200, {"ok": True, "service": "familyguard", "revision": "lock-time-fix-v5", "time": now_ms()})
+            self._json(200, {"ok": True, "service": "familyguard", "revision": "foreground-emptyplan-v6", "time": now_ms()})
             return
         if not self._auth():
             return
@@ -531,6 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                     "model": str(body.get("model", "") or "")[:40],
                     "android": str(body.get("android", "") or "")[:12],
                     "flags": body.get("flags") if isinstance(body.get("flags"), dict) else {},
+                    "currentApp": str(body.get("currentApp", "") or "")[:200],
                 }
                 STORAGE.save(state)
                 self._json(200, policy_payload(state))
@@ -559,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/plan":
                 slots = body.get("slots")
-                if not isinstance(slots, list) or not slots:
+                if not isinstance(slots, list):
                     self._json(400, {"ok": False, "error": "bad_slots"})
                     return
                 clean = []
@@ -593,9 +600,6 @@ class Handler(BaseHTTPRequestHandler):
                         if parsed:
                             days = sorted(parsed)
                     clean.append({"mode": mode, "start": start, "end": end, "days": days})
-                if not clean:
-                    self._json(400, {"ok": False, "error": "bad_slots"})
-                    return
                 clean.sort(key=lambda s: int(s["start"].split(":")[0]) * 60 + int(s["start"].split(":")[1]))
                 state["plan"] = {"enabled": True, "slots": clean}
                 # 改了计划就取消手动覆盖，立即按新计划执行。
