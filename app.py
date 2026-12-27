@@ -137,7 +137,7 @@ def _slot_has_day(slot, dow):
 def _mode_at(slots, dow, minute):
     """按周几计算某分钟所处的时段；跨午夜时段按开始日生效。
 
-    没有时段时返回 sleep（始终睡眠）；有时段但没有覆盖该分钟（缺口）时返回 free。
+    没有时段、或当前时间不在任何时段内（缺口），都返回 sleep（锁定）。
     """
     if not slots:
         return "sleep"
@@ -164,7 +164,7 @@ def _mode_at(slots, dow, minute):
             if rank > best_rank:
                 best_rank = rank
                 best = slot.get("mode")
-    return best or "free"
+    return best or "sleep"
 
 
 def next_boundary_ms(plan) -> int:
@@ -481,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._json(200, {"ok": True, "service": "familyguard", "revision": "foreground-emptyplan-v6", "time": now_ms()})
+            self._json(200, {"ok": True, "service": "familyguard", "revision": "gap-sleep-v7", "time": now_ms()})
             return
         if not self._auth():
             return
